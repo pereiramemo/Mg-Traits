@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""1.Validate metagenomic FASTA/FASTQ reads and write a prefixed FASTA and QC table."""
+"""Validate metagenomic FASTA/FASTQ reads and write a prefixed FASTA and QC table."""
 
 import argparse
 import gzip
@@ -11,10 +11,15 @@ import sys
 import tempfile
 from collections import Counter
 
+import Bio.SeqIO.QualityIO
+from Bio.Data.IUPACData import ambiguous_dna_letters
+from Bio.SeqIO.FastaIO import SimpleFastaParser
+from Bio.SeqUtils import gc_fraction
 
-VALID_BASES = set("ACGTNRYKMSWBDHV") #ok
-BAD_HEADER_CHARS = set(" \t\n\r>") #ok
-CHECKSUM_ALGORITHMS = ("md5", "sha1", "sha256", "sha384", "sha512") 
+VALID_BASES = frozenset(ambiguous_dna_letters.upper())
+INVALID_BASES_TRANSLATION = str.maketrans("", "", "".join(VALID_BASES))
+BAD_HEADER_CHARS = set(" \t\n\r>")
+CHECKSUM_ALGORITHMS = ("md5", "sha1", "sha256", "sha384", "sha512")
 
 
 def parse_args() -> argparse.Namespace:
@@ -24,7 +29,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--input_file", required=True, help="Input FASTA/FASTQ file, optionally gzip-compressed")
     parser.add_argument("--nslots", type=int, default=12, help="Retained for pipeline compatibility")
-    parser.add_argument("--output_dir", required=True, help="Output root (creates module1/<sample_name>/)")
+    parser.add_argument(
+        "--output_dir",
+        default="mg-traits-out",
+        help="Output root (default: mg-traits-out; creates module1/<sample_name>/)",
+    )
     parser.add_argument("--overwrite", action="store_true", help="Replace an existing output directory")
     parser.add_argument("--sample_name", default="metagenomex", help="Sample identifier used in FASTA headers")
     parser.add_argument("--id_sep", default="|", help="Separator between sample name and original header")
@@ -50,15 +59,10 @@ def open_text_input(path: str):
 
 
 def detect_format(path: str, handle) -> str:
-    
-    """4. Determina si la entrada es FASTA o FASTQ por su extension o primer encabezado."""
+    """Determine format from the extension or the first non-empty line."""
     extension = os.path.basename(path).lower()
     if extension.endswith(".gz"):
         extension = extension[:-3]
-    if extension.endswith((".fastq", ".fq")):
-        return "fastq"
-    if extension.endswith((".fasta", ".fa", ".fna", ".fas")):
-        return "fasta"
 
     position = handle.tell()
     first = ""
@@ -67,6 +71,14 @@ def detect_format(path: str, handle) -> str:
             first = line.lstrip()[:1]
             break
     handle.seek(position)
+    if extension.endswith((".fastq", ".fq")):
+        if first != "@":
+            raise ValueError("FASTQ input must start with a record header")
+        return "fastq"
+    if extension.endswith((".fasta", ".fa", ".fna", ".fas")):
+        if first != ">":
+            raise ValueError("FASTA input must start with a record header")
+        return "fasta"
     if first == ">":
         return "fasta"
     if first == "@":
@@ -75,109 +87,84 @@ def detect_format(path: str, handle) -> str:
 
 
 def iter_fasta_records(handle):
-    
-    """5. Recorre registros FASTA validando encabezados y secuencias no vacias."""
-    header = None
-    sequence = []
+    """Parse FASTA with Biopython's fast tuple parser and reject empty records."""
     found_record = False
-    for line_number, line in enumerate(handle, 1):
-        line = line.strip()
-        if not line:
-            continue
-        if line.startswith(">"):
-            if header is not None:
-                seq = "".join(sequence).upper()
-                if not seq:
-                    raise ValueError(f"FASTA record {header!r} has no sequence")
-                yield header, seq
-            header = line[1:].strip()
-            if not header:
-                raise ValueError(f"empty FASTA header on line {line_number}")
-            sequence = []
-            found_record = True
-        else:
-            if header is None:
-                raise ValueError(f"sequence data before the first FASTA header on line {line_number}")
-            sequence.append("".join(line.split()).upper())
-    if header is not None:
-        seq = "".join(sequence).upper()
-        if not seq:
+    for header, sequence in SimpleFastaParser(handle):
+        found_record = True
+        header = header.strip()
+        if not header:
+            raise ValueError("empty FASTA header")
+        sequence = sequence.upper()
+        if not sequence:
             raise ValueError(f"FASTA record {header!r} has no sequence")
-        yield header, seq
+        yield header, sequence
     if not found_record:
         raise ValueError("input contains no FASTA records")
 
 
 def iter_fastq_records(handle):
-    
-    """6. Lee registros FASTQ y valida que sus cuatro lineas sean consistentes."""
-    record_number = 0
-    while True:
-        header_line = handle.readline()
-        if not header_line:
-            break
-        if not header_line.strip():
-            continue
-        record_number += 1
-        header = header_line.rstrip("\r\n")
-        if not header.startswith("@") or not header[1:].strip():
-            raise ValueError(f"invalid FASTQ header for record {record_number}")
-        sequence = handle.readline().strip().upper()
-        separator = handle.readline().rstrip("\r\n")
-        quality = handle.readline().rstrip("\r\n")
-        if not sequence or not separator.startswith("+") or len(sequence) != len(quality):
-            raise ValueError(f"invalid sequence/quality data for FASTQ record {record_number}")
-        yield header[1:].strip(), sequence
-    if record_number == 0:
+    """Parse FASTQ with Biopython's low-overhead iterator."""
+    found_record = False
+    for header, sequence, _ in Bio.SeqIO.QualityIO.FastqGeneralIterator(handle):
+        found_record = True
+        header = header.strip()
+        sequence = sequence.upper()
+        if not header:
+            raise ValueError("empty FASTQ header")
+        if not sequence:
+            raise ValueError(f"FASTQ record {header!r} has no sequence")
+        yield header, sequence
+    if not found_record:
         raise ValueError("input contains no FASTQ records")
 
 
-def percentile(length_counts: Counter, rank: int) -> int:
-    
-    """7. Obtiene un percentil por rango acumulado sobre la distribucion de longitudes."""
-    cumulative = 0
-    for length in sorted(length_counts):
-        cumulative += length_counts[length]
-        if cumulative >= rank:
-            return length
-    raise ValueError("cannot calculate a percentile for an empty input")
-
-
-def calculate_metrics(length_counts: Counter, total_bases: int,
-                      below_min: int, above_max: int) -> dict:
-    
-    
-    """8. Calcula estadisticas de lectura y porcentajes desde los contadores acumulados."""
+def calculate_metrics(
+    length_counts: Counter,
+    total_bases: int,
+    below_min: int,
+    above_max: int,
+    gc_bases: float,
+) -> dict:
+    """Calculate read statistics from accumulated counts."""
     total_reads = sum(length_counts.values())
     if not total_reads:
         raise ValueError("input contains no reads")
-    ordered_lengths = sorted(length_counts)
+    sorted_lengths = sorted(length_counts)
+
+    def percentile_for_rank(rank: int) -> int:
+        cumulative = 0
+        for length in sorted_lengths:
+            cumulative += length_counts[length]
+            if cumulative >= rank:
+                return length
+        raise ValueError("cannot calculate a percentile for an empty input")
+
     first_middle = (total_reads + 1) // 2
     second_middle = (total_reads + 2) // 2
     median = (
-        percentile(length_counts, first_middle) + percentile(length_counts, second_middle)
+        percentile_for_rank(first_middle) + percentile_for_rank(second_middle)
     ) / 2
     return {
-        "total_reads": total_reads, #ok
-        "total_bases": total_bases, #ok
-        "min_length": ordered_lengths[0],
-        "max_length": ordered_lengths[-1],
+        "total_reads": total_reads,
+        "total_bases": total_bases,
+        "gc_percent": round(gc_bases * 100 / total_bases, 6),
+        "min_length": sorted_lengths[0],
+        "max_length": sorted_lengths[-1],
         "mean_length": total_bases / total_reads,
         "median_length": median,
         "mode_length": min(length_counts, key=lambda length: (-length_counts[length], length)),
-        "length_p5": percentile(length_counts, max(1, math.ceil(total_reads * 0.05))),
-        "length_p25": percentile(length_counts, max(1, math.ceil(total_reads * 0.25))),
-        "length_p50": percentile(length_counts, max(1, math.ceil(total_reads * 0.50))),
-        "length_p75": percentile(length_counts, max(1, math.ceil(total_reads * 0.75))),
-        "length_p95": percentile(length_counts, max(1, math.ceil(total_reads * 0.95))),
+        "length_p5": percentile_for_rank(max(1, math.ceil(total_reads * 0.05))),
+        "length_p25": percentile_for_rank(max(1, math.ceil(total_reads * 0.25))),
+        "length_p50": percentile_for_rank(max(1, math.ceil(total_reads * 0.50))),
+        "length_p75": percentile_for_rank(max(1, math.ceil(total_reads * 0.75))),
+        "length_p95": percentile_for_rank(max(1, math.ceil(total_reads * 0.95))),
         "reads_below_min_length": below_min,
         "reads_above_max_length": above_max,
     }
 
 
 def write_log(log_path: str, status: str, message: str) -> None:
-    
-    """9. Registra un mensaje sencillo de SUCCESS, ERROR o WARNING en el log."""
+    """Write a SUCCESS, ERROR, or WARNING message to the log."""
     try:
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
         with open(log_path, "a", encoding="utf-8") as log:
@@ -196,8 +183,7 @@ def file_checksum(path: str, algorithm: str = "sha256") -> str:
 
 
 def main() -> int:
-    
-    """10. Valida argumentos y entrada, genera el FASTA prefijado y escribe la tabla QC."""
+    """Validate input, write normalized FASTA, and report QC metrics."""
     args = parse_args()
     output_root = os.path.abspath(args.output_dir)
     safe_sample_name = (
@@ -318,6 +304,7 @@ def main() -> int:
             records = iter_fasta_records(source) if file_format == "fasta" else iter_fastq_records(source)
             length_counts = Counter()
             total_bases = 0
+            gc_bases = 0.0
             below_min = 0
             above_max = 0
 
@@ -327,11 +314,11 @@ def main() -> int:
             ) as output:
                 fasta_tmp = output.name
                 for header, sequence in records:
-                    invalid = set(sequence) - VALID_BASES
+                    invalid = sequence.translate(INVALID_BASES_TRANSLATION)
                     if invalid:
                         raise ValueError(
                             f"record {header!r} contains invalid nucleotide characters: "
-                            f"{', '.join(sorted(invalid))}"
+                            f"{', '.join(sorted(set(invalid)))}"
                         )
                     if not header.startswith(f"{args.sample_name}{args.id_sep}"):
                         header = f"{args.sample_name}{args.id_sep}{header}"
@@ -339,10 +326,13 @@ def main() -> int:
                     length = len(sequence)
                     length_counts[length] += 1
                     total_bases += length
+                    gc_bases += gc_fraction(sequence, ambiguous="ignore") * length
                     below_min += length < args.min_read_length
                     above_max += length > args.max_read_length
 
-        metrics = calculate_metrics(length_counts, total_bases, below_min, above_max)
+        metrics = calculate_metrics(
+            length_counts, total_bases, below_min, above_max, gc_bases
+        )
         checksum_algorithm = args.checksum or "sha256"
         input_checksum = file_checksum(input_path, checksum_algorithm)
         if args.checksum:
