@@ -1,0 +1,5 @@
+name: mg-traits-module-1
+channels:
+  - miniconda
+dependencies:
+  - python>=3.8
